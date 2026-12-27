@@ -45,11 +45,20 @@ assert.deepEqual(deepseek.map(m => m.id), ['deepseek-reasoner'], 'hidden model f
 const minimax = await llm.listModels('minimax')
 assert.deepEqual(minimax.map(m => m.id), ['MiniMax-M3'], 'other providers untouched')
 
-// Committing into the running reference (what the Loader does on a form
-// write) must be observed by the next catalog read, without a fiber remount.
-const { createVolatile, updateVolatile } = await import('@deepseek-ai/cosmokit')
-const running = fiber.config.hidden
-updateVolatile(running, createVolatile([{ provider: 'minimax', model: 'MiniMax-M3', name: 'MiniMax M3' }]))
+// Cordis 4.2 keeps the resolved plain view on `fiber.config`; the live
+// volatile references sit on the fiber's effectiveConfig. Commit into that
+// reference the way the 0.3 Loader does (_commitVolatile), without remounting.
+const { updateVolatile, volatileEntries } = await import('@deepseek-ai/cosmokit')
+const runtime = fiber.ctx.fiber
+const uid = runtime.uid
+const refs = volatileEntries(runtime.effectiveConfig)
+assert.deepEqual(refs.map(({ path }) => path), [['hidden']], 'hidden is the running volatile reference')
+const candidate = runtime.resolveConfig({ hidden: [{ provider: 'minimax', model: 'MiniMax-M3', name: 'MiniMax M3' }] })
+assert.notEqual(candidate.hidden, refs[0].ref, 'candidate parses into a fresh reference')
+assert.equal(runtime.effectiveConfig.hidden.get()[0].model, 'deepseek-chat', 'running reference still holds the original value')
+updateVolatile(refs[0].ref, candidate.hidden)
+assert.equal(fiber.ctx.fiber.uid, uid, 'volatile commit did not remount the plugin')
+assert.deepEqual(fiber.ctx.fiber.effectiveConfig.hidden.get().map(e => e.model), ['MiniMax-M3'], 'running reference now holds the committed value')
 const after = await llm.listModels('minimax')
 assert.deepEqual(after.map(m => m.id), [], 'in-place volatile commit filters new entries')
 

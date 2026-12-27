@@ -19,8 +19,9 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
-// Type-only: ctx.remote with the formal `session.modelCatalog()` signature.
+// Type-only: ctx.remote, its forwarded events, and the formal `models.catalog()` signature.
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
+import type {} from '@deepseek-ai/dsh-api-settings-controller/remote'
 import { MODEL_VISIBILITY_NS, type VisibilitySection } from '../namespace.ts'
 import { ModelVisibilityCardController, type ModelCatalogReader } from './controller.ts'
 import { ModelVisibilityCard } from './ModelVisibilityCard.tsx'
@@ -28,9 +29,9 @@ import { LOCALE_NS, en, zh } from './locales.ts'
 import { installSettingsNavIcon } from './settings-nav-icon.ts'
 
 export const name = 'dsh-model-visibility'
-// `remote.session` carries the Host model catalog; `configForms` is the
-// durable hidden-list form; `slots`/`locale` are the contribution surfaces.
-export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.session'] as const
+// `remote.models` carries the Host model catalog (DSH 0.3+); `configForms`
+// is the durable hidden-list form; `slots`/`locale` are the contribution surfaces.
+export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.models'] as const
 
 export function apply(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(LOCALE_NS, { zh, en }), 'model-visibility: copy dictionaries')
@@ -40,7 +41,7 @@ export function apply(ctx: Context): void {
   const form = ctx.configForms.get<VisibilitySection>(MODEL_VISIBILITY_NS)
   const catalog: ModelCatalogReader = {
     async read() {
-      const response = await ctx.remote.session.modelCatalog()
+      const response = await ctx.remote.models.catalog()
       if (!response.ok) {
         throw new Error(`${response.error.code}: ${response.error.message}`)
       }
@@ -51,19 +52,25 @@ export function apply(ctx: Context): void {
   ctx.effect(() => () => { controller.dispose() }, 'model-visibility: card controller')
 
   // Keep the catalog fresh on pushed invalidations (the same channels the
-  // official Models page listens to): provider-topology changes, and settings
-  // writes — a provider's model-catalog edit (renames included) commits
-  // volatile-only, which emits NO adapter event, so the settings document
-  // channel is the only signal. Our own hidden-list write already re-reads
-  // the catalog, so it is filtered out to avoid a redundant fetch.
+  // official model-selection service listens to): provider topology, model
+  // list changes, settings writes, and credential updates. A provider's
+  // model-catalog edit (renames included) commits volatile-only, so the
+  // settings document channel is the only signal for it. Our own hidden-list
+  // write already re-reads the catalog, so its settings echo is filtered out
+  // to avoid a redundant fetch.
   ctx.effect(() => {
-    const offAdapters = ctx.remote.$on('llm/adapters-updated', () => { void controller.load() })
-    const offSettings = ctx.remote.$on('settings/document-updated', (ns) => {
-      if (ns !== MODEL_VISIBILITY_NS) void controller.load()
-    })
+    const reload = (): void => { void controller.load() }
+    const disposers = [
+      ctx.remote.$on('llm/adapters-updated', reload),
+      ctx.remote.$on('llm/models-updated', reload),
+      ctx.remote.$on('settings/document-updated', (ns) => {
+        if (ns !== MODEL_VISIBILITY_NS) reload()
+      }),
+      ctx.remote.$on('credentials/record-updated', reload),
+      ctx.remote.$on('credentials/reference-updated', reload),
+    ]
     return () => {
-      offAdapters()
-      offSettings()
+      for (const dispose of disposers) dispose()
     }
   }, 'model-visibility: catalog invalidation')
 
